@@ -206,17 +206,80 @@ export const getNftSecurityOverview = async (address: Address) => {
   return requiredInsights;
 };
 
+// Legacy Chainalysis sanctions oracle on Ethereum mainnet (stopped updating March 2026).
 const CHAINALYSIS_ORACLE_CONTRACT_ADDRESS =
-  "0x40C57923924B5c5c5455c48D93317139ADDaC8fb";
+  "0x40C57923924B5c5c5455c48D93317139ADDaC8fb" as const;
+
+async function isSanctionedViaApi(
+  address: Address,
+  rawApiUrl: string,
+): Promise<boolean> {
+  let base: URL;
+  try {
+    base = new URL(rawApiUrl.trim());
+  } catch {
+    throw new Error("SANCTIONS_API_URL must be a valid https:// URL");
+  }
+  if (base.protocol !== "https:" || base.username || base.password) {
+    throw new Error(
+      "SANCTIONS_API_URL must use an https:// origin without credentials",
+    );
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const endpoint = new URL(base.origin);
+  endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(address)}`;
+  endpoint.searchParams.set("only", "sanctions");
+
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const apiKey = process.env.SANCTIONS_API_KEY?.trim();
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(endpoint.toString(), {
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Sanctions API returned HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      sanctions?: { complete?: unknown; status?: unknown };
+    };
+    if (data?.sanctions?.complete !== true) {
+      throw new Error("Sanctions API response was incomplete");
+    }
+    if (data.sanctions.status === "SANCTIONED") return true;
+    if (
+      data.sanctions.status === "NONE" ||
+      data.sanctions.status === "UNSANCTIONED"
+    ) {
+      return false;
+    }
+    throw new Error("Sanctions API returned an unrecognized status");
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function isSanctionedByChainalysis(address: Address): Promise<boolean> {
+  const apiUrl = process.env.SANCTIONS_API_URL?.trim();
+  if (apiUrl) {
+    return isSanctionedViaApi(address, apiUrl);
+  }
+
   const client = createPublicClient({
     chain: mainnet,
     transport: http(),
   });
+  const oracleAddress = (process.env.SANCTIONS_ORACLE_ADDRESS?.trim() ||
+    CHAINALYSIS_ORACLE_CONTRACT_ADDRESS) as `0x${string}`;
 
   const isSanctioned = await client.readContract({
-    address: CHAINALYSIS_ORACLE_CONTRACT_ADDRESS,
+    address: oracleAddress,
     abi: chainalysisScreenerAbi,
     functionName: "isSanctioned",
     args: [address],
